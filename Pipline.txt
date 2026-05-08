@@ -1,0 +1,277 @@
+Here is the complete updated pipeline:
+
+---
+
+# VLM QLoRA Fine-Tuning Pipeline — Complete Reference
+
+---
+
+## Kaggle · GPU T4 ×2 — Training Pipeline
+
+---
+
+### Part 0 — Environment Setup
+pip install all dependencies — transformers, peft, bitsandbytes, datasets, accelerate, torch, evaluate, rouge-score
+Verify GPU availability — torch.cuda.is_available(), print device count and GPU names (confirms T4×2)
+Set all seeds globally — random.seed(42), np.random.seed(42), torch.manual_seed(42), torch.cuda.manual_seed_all(42)
+
+
+
+
+### Part 1 — Dataset Exploration
+
+- `dataset` — nougat-training-dataset-example (Kaggle)
+- Inspect image–markdown pairs, layout variance
+- Analyze document types: scientific, structured, tables
+- Check image resolution distribution
+- Identify noise, blank pages, corrupt samples
+- `output` — EDA notebook cell, sample count
+
+---
+
+### Part 2 — Data Preparation · ChatML Format
+
+- `format` — ChatML: system + user + assistant turns
+- user turn: image (pixel values) + instruction prompt
+- assistant turn: ground-truth markdown string
+- Resize images → 512–768 px (shorter edge)
+- Normalize to model's expected pixel range
+- Use `processor.apply_chat_template()` — NOT tokenizer directly — handles image placeholders and vision tokens correctly
+- `tokenize=False`, `add_generation_prompt=False` during training
+- `add_generation_prompt=True` during inference
+- `attention_mask` + `labels` with -100 on prompt tokens
+- `max_length = 2048` — set in processor call, `truncation=True`
+- Explicit dataset filtering before training:
+  - Drop samples where markdown length < 10 chars
+  - Drop samples where markdown length > 2048 tokens
+  - Drop corrupt or unloadable PIL images
+  - Drop blank/whitespace-only markdown strings
+  - Log dropped count before training starts
+
+---
+
+### Part 3 — Dataset Subsetting & Split
+
+- Select full dataset or subset (memory-aware)
+- 80% train / 20% validation stratified split
+- `random_seed` fixed (e.g. 42) for reproducibility
+- Use `datasets.Dataset` or custom `torch.utils.data.Dataset`
+- Collate fn: dynamic padding per batch
+- `DataLoader`: pin_memory=True, num_workers=2
+
+---
+
+### Part 4a — Model Loading · QLoRA Setup
+
+- `model` — Qwen2-VL-2B-Instruct (HuggingFace)
+- `BitsAndBytesConfig`: load_in_4bit=True
+- bnb_4bit_compute_dtype = bfloat16
+- bnb_4bit_use_double_quant = True
+- bnb_4bit_quant_type = "nf4"
+- `device_map` = "auto" (spans T4 ×2)
+- `prepare_model_for_kbit_training()`
+- Freeze all base weights
+- `model.gradient_checkpointing_enable()`
+- `model.config.use_cache = False` — required pair with gradient checkpointing, prevents memory spikes mid-training
+
+---
+
+### Part 4b — LoRA Adapter Configuration
+
+- `LoraConfig` via PEFT library
+- r = 8 or 16 (LoRA rank)
+- lora_alpha = 2× rank (16 or 32)
+- lora_dropout = 0.05
+- target_modules: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`
+- bias = "none"
+- task_type = CAUSAL_LM
+- `get_peft_model()` → log trainable param count
+
+---
+
+### Part 4c — Training Hyperparameters
+
+- per_device_train_batch_size = 1–2
+- gradient_accumulation_steps = 4–8
+- effective batch ≈ 8–16 samples/step
+- learning_rate = 1e-4 to 2e-4
+- lr_scheduler = cosine with warmup
+- warmup_ratio = 0.03
+- num_train_epochs = 2–5
+- fp16 = True (T4 native)
+- optim = paged_adamw_32bit
+- `logging_steps` = 10, `eval_steps` = 50
+- save_strategy = "epoch"
+- load_best_model_at_end = True
+
+---
+
+### Part 4d — Training Loop · Deliverable Metrics
+
+- Log train loss per step → loss curve plot
+- Log eval loss per epoch → val loss curve plot
+- Use `Trainer` or custom loop with `accelerate`
+- TensorBoard / W&B logging (optional on Kaggle)
+- Save `trainer_state.json` for loss history
+- Screenshot loss curves → deliverable #2
+
+---
+
+### Part 5 — Markdown Generation · Validation Set
+
+- Load fine-tuned model + LoRA adapter
+- `model.config.use_cache = True` — re-enable for inference
+- `model.generate()`: num_beams = 1 (greedy — better for OCR-style tasks)
+- max_new_tokens = 512–1024
+- `eos_token_id = processor.tokenizer.eos_token_id` — prevents infinite generation
+- `max_length = 2048`
+- Decode output: `tokenizer.decode(skip_special_tokens=True)`
+- Strip instruction echo from output string
+- Compare generated vs ground-truth markdown
+- `BLEU` / `ROUGE-L` score per sample (optional metric)
+
+---
+
+### Part 6 — Testing · 6 Image Outputs
+
+- 3 images from training set → run inference
+- 3 unseen document images → run inference
+- Unseen images: different doc type / font / layout
+- Log generated markdown for each
+- Compare with ground truth where available
+- `output` — 6× (image, pred, gt) triplets
+
+---
+
+### Bonus 3 — Zero-Shot Baseline (after Part 6)
+
+- Load base Qwen2-VL-2B-Instruct with no LoRA adapter
+- Run inference on the same 6 test images from Part 6
+- Display zero-shot vs fine-tuned outputs side by side in the same visualization cell
+
+---
+
+### Visualization Module · Side-by-Side Display
+
+- 3-column layout: input image | ground truth | generated
+- For Bonus 3: 4-column layout: input image | ground truth | zero-shot | fine-tuned
+- Render markdown as formatted text (not raw string)
+- Use `IPython.display` or matplotlib figure
+- Screenshot each triplet → deliverable #3
+- Highlight diff (optional): token-level mismatch coloring
+- Include sample index, BLEU/ROUGE score in caption
+
+---
+
+## Kaggle — Model Export
+
+---
+
+### Adapter Save · LoRA Weights
+
+- `model.save_pretrained("./adapter")`
+- Saves: adapter_config.json + adapter_model.bin
+- Does NOT save full base weights (small file)
+- Zip + download from Kaggle output
+
+---
+
+### Config Save · Processor + Tokenizer
+
+- `processor.save_pretrained("./processor")`
+- Needed for inference: image preprocessing config
+- Alternatively load from HuggingFace Hub at runtime
+- Base model loaded from Hub — no need to export
+
+---
+
+## Local · FastAPI Backend — Inference Server
+
+---
+
+### Server Setup · FastAPI + Uvicorn
+
+- `FastAPI` + `uvicorn` ASGI server
+- `python-multipart` for file upload parsing
+- CORS middleware: allow React dev origin (localhost:5173)
+- Lifespan event: load model once on startup
+- Model kept in memory — no reload per request
+
+---
+
+### Model Loading · Base + Adapter at Startup
+
+- Load `Qwen2-VL-2B-Instruct` from HuggingFace Hub
+- Apply 4-bit quant config (same BitsAndBytesConfig)
+- Load LoRA adapter via `PeftModel.from_pretrained()`
+- Load `AutoProcessor` for image + text
+- `model.config.use_cache = True` at inference
+- device = cuda if available else cpu
+
+---
+
+### Endpoint · POST /generate
+
+- Accepts: `multipart/form-data` — image file
+- Decode bytes → PIL Image → RGB
+- Build ChatML prompt using `processor.apply_chat_template()` — same instruction as training, `add_generation_prompt=True`
+- Run `processor()` → input tensors → GPU
+- Run `model.generate()` with `eos_token_id`, `num_beams=1`, `max_new_tokens=512–1024`
+- Decode → strip prompt echo
+- Use `time.perf_counter()` around generate() call
+- Returns: `{"markdown": "...", "inference_time": "2.4s"}` — round to 1 decimal
+- HTTP 422 on bad file type, 500 on inference error
+
+---
+
+### Extra Endpoints · Health + Metadata
+
+- GET /health → `{"status": "ok"}`
+- GET /model-info → model name, adapter path, device
+- Useful for React UI status indicator
+
+---
+
+## Local · React Frontend — UI Application
+
+---
+
+### Framework + Libraries
+
+- `Vite` + `React 18` + TypeScript
+- `react-markdown` — render markdown output
+- `remark-gfm` — tables, strikethrough support
+- `axios` or fetch API for POST /generate
+- `react-dropzone` for drag-and-drop upload
+- Tailwind CSS or plain CSS modules
+
+---
+
+### UI Components · Page Layout
+
+- ImageUploader: drag-drop zone + file input fallback
+- ImagePreview: thumbnail of uploaded image
+- GenerateButton: disabled while loading
+- LoadingSpinner: shown during inference
+- MarkdownRenderer: `react-markdown` + syntax highlight + `CopyButton`
+- `CopyButton`: `navigator.clipboard.writeText(markdown)` — label toggles "Copy" → "Copied!" for 2s
+- InferenceTime display: show `inference_time` from API response below output
+- StatusBar: shows /health ping result
+
+---
+
+### State Management · React State Flow
+
+- useState: imageFile, imagePreviewUrl, markdown, inferenceTime, loading, error
+- On file select → update imageFile + create object URL
+- On generate click → FormData → POST /generate
+- On response → set markdown + inferenceTime state → render
+- Error boundary: display error message inline
+
+---
+
+### Accepted Formats · Image Validation
+
+- Accept: image/png, image/jpeg, image/webp
+- Max file size: 10 MB client-side check
+- Validate MIME type before sending to API
