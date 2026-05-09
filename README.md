@@ -2,27 +2,19 @@
 
 > Fine-tuning **Qwen2-VL-2B-Instruct** with QLoRA on Kaggle T4×2 GPUs to convert document images into structured markdown.
 
+🔗 **Live Demo:** [HuggingFace Spaces](https://huggingface.co/spaces/ImranAliNaeem/qwen2vl-document-markdown)
+
 ---
 
 ## Table of Contents
 
 - [Overview](#overview)
+- [Training Results](#training-results)
 - [Dataset](#dataset)
 - [Project Structure](#project-structure)
 - [Pipeline](#pipeline)
-  - [Part 0 — Environment Setup](#part-0--environment-setup)
-  - [Part 1 — Dataset Exploration](#part-1--dataset-exploration)
-  - [Part 2 — Data Preparation](#part-2--data-preparation)
-  - [Part 3 — Dataset Split](#part-3--dataset-split)
-  - [Part 4 — QLoRA Fine-Tuning](#part-4--qlora-fine-tuning)
-  - [Part 5 — Markdown Generation](#part-5--markdown-generation)
-  - [Part 6 — Testing](#part-6--testing)
-  - [Bonus — Zero-Shot Baseline](#bonus--zero-shot-baseline)
-- [Training Results](#training-results)
-- [Local Deployment](#local-deployment)
-  - [FastAPI Backend](#fastapi-backend)
-  - [React Frontend](#react-frontend)
 - [Key Design Decisions](#key-design-decisions)
+- [Deployment](#deployment)
 - [Requirements](#requirements)
 
 ---
@@ -37,7 +29,23 @@
 | Dataset | Nougat Training Dataset Example (Kaggle) |
 | Platform | Kaggle · GPU T4 ×2 |
 | Framework | PyTorch + HuggingFace Transformers + PEFT |
-| Deployment | FastAPI + React (local) |
+| Deployment | Gradio on HuggingFace Spaces |
+
+---
+
+## Training Results
+
+| Epoch | Train Loss | Eval Loss | Saved |
+|---|---|---|---|
+| 1 | 0.1219 | 0.1044 | ✓ |
+| 2 | 0.0732 | 0.0993 | ✓ best |
+
+| Metric | Score |
+|---|---|
+| ROUGE-1 | 0.9214 |
+| ROUGE-2 | 0.9093 |
+| ROUGE-L | 0.9188 |
+| BLEU | 0.8444 |
 
 ---
 
@@ -58,7 +66,7 @@
 └── ...
 ```
 
-Each `.png` is a document page image. Each `.mmd` is the paired ground-truth markdown target.
+Each `.png` is a document page image. Each `.mmd` is the paired ground-truth markdown target. No JSONL index — pairing is by matching filename stem within each folder.
 
 **Stats:**
 
@@ -80,23 +88,15 @@ Each `.png` is a document page image. Each `.mmd` is the paired ground-truth mar
 project/
 ├── notebook/
 │   └── vlm_qlora_finetune.ipynb     # Full Kaggle training notebook
-├── backend/
-│   ├── main.py                      # FastAPI server
-│   ├── model.py                     # Model loading + inference logic
-│   └── requirements.txt
-├── frontend/
-│   ├── src/
-│   │   ├── App.tsx
-│   │   ├── components/
-│   │   │   ├── ImageUploader.tsx
-│   │   │   ├── MarkdownRenderer.tsx
-│   │   │   ├── StatusBar.tsx
-│   │   │   └── LoadingSpinner.tsx
-│   └── package.json
-├── adapter/                         # Saved LoRA weights (from Kaggle)
-│   ├── adapter_config.json
-│   └── adapter_model.bin
-└── README.md
+├── app.py                           # Gradio app (HuggingFace Spaces)
+├── requirements.txt                 # Spaces dependencies
+├── adapter_config.json              # LoRA adapter config
+├── adapter_model.safetensors        # LoRA adapter weights (73.9 MB)
+└── processor/
+    ├── chat_template.jinja
+    ├── processor_config.json
+    ├── tokenizer.json
+    └── tokenizer_config.json
 ```
 
 ---
@@ -113,25 +113,26 @@ print("GPU count:", torch.cuda.device_count())
 # → Tesla T4 + Tesla T4
 
 # Global seeds
-random.seed(42)
-np.random.seed(42)
-torch.manual_seed(42)
-torch.cuda.manual_seed_all(42)
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+torch.cuda.manual_seed_all(SEED)
 ```
 
 ---
 
 ### Part 1 — Dataset Exploration
 
-- Scanned all 2,229 document subfolders using `Path.iterdir()` + `glob("*.png")`
-- Matched `.png` to `.mmd` by identical filename stem
-- Checked image resolution distribution across 200 samples
+- Scanned all 2,229 subfolders using `Path.iterdir()` + `glob("*.png")`
+- Matched `.png` to `.mmd` by identical filename stem — no JSONL needed
+- Checked image resolution: all fixed at 816×1056 px
 - Analyzed markdown length distribution across all 14,236 pairs
 - Identified noise: 3 blank, 13 too-short, 56 very-long samples
 
 ---
 
-### Part 2 — Data Preparation
+### Part 2 — Data Preparation · ChatML Format
 
 **ChatML format per sample:**
 
@@ -144,10 +145,13 @@ assistant: <ground-truth markdown>
 **Critical — use processor not tokenizer:**
 
 ```python
+# training
 text = processor.apply_chat_template(
-    messages,
-    tokenize=False,
-    add_generation_prompt=False   # True at inference time
+    messages, tokenize=False, add_generation_prompt=False
+)
+# inference
+text = processor.apply_chat_template(
+    messages, tokenize=False, add_generation_prompt=True
 )
 ```
 
@@ -158,13 +162,13 @@ labels = input_ids.clone()
 labels[:prompt_len] = -100   # model learns only assistant markdown tokens
 ```
 
-**Filtering rules:**
+**Filtering rules applied:**
 
 | Rule | Dropped |
 |---|---|
 | Blank/whitespace markdown | 3 |
 | Markdown < 10 chars | 13 |
-| Approx tokens > 2048 | ~56 |
+| Approx tokens > 1536 | ~56 |
 | Corrupt images | 0 |
 
 ---
@@ -172,20 +176,20 @@ labels[:prompt_len] = -100   # model learns only assistant markdown tokens
 ### Part 3 — Dataset Split
 
 ```
-Train : 80%  → ~11,331 samples
-Val   : 20%  → ~2,833  samples
+Train : 80%  → ~11,331 samples   (train_data)
+Val   : 20%  → ~2,833  samples   (val_data)
 random_seed  = 42
 ```
 
 - Custom `torch.utils.data.Dataset`
-- Dynamic padding collate function (pad to longest in batch)
-- `DataLoader`: `pin_memory=True`, `num_workers=2`
+- Dynamic padding collate function — pad to longest in batch
+- `DataLoader`: `pin_memory=True`, `num_workers=0`
 
 ---
 
 ### Part 4 — QLoRA Fine-Tuning
 
-**4-bit quantization:**
+**4-bit quantization config:**
 
 ```python
 BitsAndBytesConfig(
@@ -196,7 +200,7 @@ BitsAndBytesConfig(
 )
 ```
 
-**LoRA adapter:**
+**LoRA adapter config:**
 
 ```python
 LoraConfig(
@@ -216,26 +220,26 @@ LoraConfig(
 |---|---|
 | per_device_train_batch_size | 2 |
 | gradient_accumulation_steps | 4 |
-| effective batch size | 16 |
+| effective batch size | 8 |
 | learning_rate | 2e-4 |
 | lr_scheduler | cosine with warmup |
 | warmup_ratio | 0.03 |
 | epochs | 2 |
 | optimizer | paged_adamw_32bit |
 | precision | fp16 |
-| max_length | 2048 |
+| max_length | 1536 |
 
 **Memory settings:**
 
 ```python
 model.gradient_checkpointing_enable()
-model.config.use_cache = False   # training
+model.config.use_cache = False   # training — T4 auto-enforces this
 # model.config.use_cache = True  # re-enable at inference
 ```
 
 ---
 
-### Part 5 — Markdown Generation
+### Part 5 — Markdown Generation · Validation Set
 
 ```python
 model.config.use_cache = True
@@ -248,14 +252,12 @@ outputs = model.generate(
 )
 ```
 
-- Greedy decoding (`num_beams=1`) — better than beam search for OCR-style structured generation
-- `eos_token_id` set explicitly — prevents infinite generation loops
-- Generated markdown compared to ground truth per validation sample
-- BLEU / ROUGE-L scores computed per sample
+- 50 validation samples evaluated with tqdm progress bar
+- BLEU / ROUGE-L computed using HuggingFace `evaluate` library
 
 ---
 
-### Part 6 — Testing
+### Part 6 — Testing · 6 Image Outputs
 
 | Test set | Count |
 |---|---|
@@ -263,102 +265,63 @@ outputs = model.generate(
 | Unseen document images | 3 |
 | **Total** | **6** |
 
-Each test sample produces: input image → generated markdown → ground truth comparison.
+Unseen images included: IEEE networking paper, ML research paper, resume — all outside training domain. Model generalized well across all document types.
 
 ---
 
 ### Bonus — Zero-Shot Baseline
 
-Run base `Qwen2-VL-2B-Instruct` (no LoRA) on the same 6 test images immediately after Part 6. Display 3-way comparison in one visualization cell:
+Base `Qwen2-VL-2B-Instruct` (no LoRA) run on same 6 test images after Part 6:
 
-```
-| Input image | Zero-shot output | Fine-tuned output |
-```
-
----
-
-## Training Results
-
-| Epoch | Train Loss | Eval Loss | Saved |
-|---|---|---|---|
-| 1 | 0.1219 | 0.1044 | ✓ best model |
-| 2 | — | — | — |
-
-Eval loss lower than train loss after Epoch 1 indicates good generalization with no overfitting.
-
----
-
-## Local Deployment
-
-### FastAPI Backend
-
-```bash
-cd backend
-pip install -r requirements.txt
-uvicorn main:app --host 0.0.0.0 --port 8000
+```python
+del model
+torch.cuda.empty_cache()
+# load base model without PeftModel
 ```
 
-**Endpoints:**
+3-way comparison: `Input image | Zero-shot output | Fine-tuned output`
 
-| Method | Endpoint | Description |
-|---|---|---|
-| POST | `/generate` | Upload image → returns markdown + inference time |
-| GET | `/health` | Server status check |
-| GET | `/model-info` | Model name, adapter path, device |
-
-**Response format:**
-
-```json
-{
-  "markdown": "# Heading\n\nParagraph text...",
-  "inference_time": "2.4s"
-}
-```
-
-### React Frontend
-
-```bash
-cd frontend
-npm install
-npm run dev
-# → http://localhost:5173
-```
-
-**Stack:**
-
-| Library | Purpose |
-|---|---|
-| Vite + React 18 + TypeScript | Framework |
-| react-dropzone | Drag-and-drop image upload |
-| react-markdown + remark-gfm | Rendered markdown preview |
-| axios | API calls to FastAPI |
-| Tailwind CSS | Styling |
-
-**Features:**
-- Drag-and-drop or click-to-upload image (PNG, JPEG, WEBP, max 10MB)
-- Loading spinner during inference
-- Rendered markdown output with syntax highlighting
-- Copy markdown button with "Copied!" toggle feedback
-- Inference time displayed below output
-- StatusBar showing backend health status
+**Observation:** Fine-tuned model significantly outperformed zero-shot on heading detection, equation formatting, citation structure, and multi-column layout handling.
 
 ---
 
 ## Key Design Decisions
 
-**`processor.apply_chat_template()` over tokenizer** — mandatory for Qwen2-VL. Handles image placeholder tokens and vision token sequences that the multimodal architecture requires.
+**`processor.apply_chat_template()` over tokenizer** — mandatory for Qwen2-VL. Handles image placeholder tokens and vision token sequences the multimodal architecture requires.
 
-**-100 label masking** — model trains only on assistant markdown tokens, not the instruction prompt. Without this, loss does not converge to a useful output.
+**-100 label masking** — model trains only on assistant markdown tokens. Without this loss does not converge to useful output.
 
-**Dynamic padding** — pad each batch to its longest sequence, not a global max. Saves significant VRAM per batch for variable-length markdown outputs.
+**Dynamic padding** — pad each batch to its longest sequence. Saves significant VRAM vs global max padding for variable-length markdown outputs.
 
-**Extended LoRA target modules** — including `gate_proj`, `up_proj`, `down_proj` (MLP FFN) alongside attention projections improves structured output generation for document tasks.
+**Extended LoRA target modules** — `gate_proj`, `up_proj`, `down_proj` (MLP FFN) alongside attention projections improves structured output generation for document tasks.
 
-**`use_cache=False` during training** — required pair with gradient checkpointing. Re-enable to `True` at inference time for faster generation.
+**`use_cache=False` during training** — required pair with gradient checkpointing. Re-enable to `True` at inference time.
 
-**Greedy decoding at inference** — `num_beams=1` outperforms beam search for OCR-style tasks. Beam search can hallucinate formatting tokens.
+**Greedy decoding** — `num_beams=1` outperforms beam search for OCR-style structured generation. Beam search can hallucinate formatting tokens.
 
-**Fixed instruction prompt** — `"Convert this document image into structured markdown."` must be character-identical during training, validation, and FastAPI inference.
+**Fixed instruction prompt** — `"Convert this document image into structured markdown."` must be character-identical during training, validation, and Gradio inference.
+
+**`num_workers=0`** — avoids `AssertionError: can only test a child process` DataLoader cleanup warnings on Kaggle multi-GPU environment.
+
+---
+
+## Deployment
+
+### Gradio on HuggingFace Spaces
+
+```
+Space: https://huggingface.co/spaces/ImranAliNaeem/qwen2vl-document-markdown
+Hardware: CPU Basic (free tier)
+```
+
+**Inference flow:**
+1. Load processor from `./processor/`
+2. Load `Qwen2-VL-2B-Instruct` in `float32` on CPU from HuggingFace Hub
+3. Apply LoRA adapter via `PeftModel.from_pretrained()` from Space root
+4. Gradio Interface: `gr.Image(type="pil")` input → `gr.Markdown` output
+5. `show_progress="full"` — visible spinner during inference
+
+> ⚠️ CPU inference takes 2–3 minutes per image on free tier.
 
 ---
 
@@ -374,28 +337,16 @@ accelerate
 evaluate
 rouge-score
 torch
+torchvision
 ```
 
-**FastAPI backend:**
+**HuggingFace Spaces (`requirements.txt`):**
 ```
-fastapi
-uvicorn
-python-multipart
-transformers
-peft
-bitsandbytes
-torch
+transformers>=4.45.0
+peft>=0.13.0
+accelerate>=0.34.0
+torch>=2.0.0
+torchvision
 Pillow
-```
-
-**React frontend:**
-```
-react
-react-dom
-react-dropzone
-react-markdown
-remark-gfm
-axios
-typescript
-vite
+gradio>=4.0.0
 ```
